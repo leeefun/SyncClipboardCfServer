@@ -29,7 +29,7 @@ Parameter segments (`/file/{fileName}`, `/api/history/{profileId}`, `/api/histor
 
 ## 3. Core Metadata Endpoints
 
-- `GET /api/version` — Returns `200 text/plain` containing `env.VERSION` (unquoted string, e.g., `3.3.0-beta1`).
+- `GET /api/version` — Returns `200 text/plain` containing `env.VERSION` (unquoted string, e.g., `3.3.5`).
 - `GET /api/time` — Returns `200 application/json` containing a JSON-quoted UTC ISO-8601 timestamp string.
 - `GET /api/capabilities` — Returns `200 application/json`:
   ```json

@@ -1,3 +1,4 @@
+import pkg from '../../../package.json';
 import { Hono } from 'hono';
 import { Bindings } from '../../env';
 import { stores } from '../../stores';
@@ -63,6 +64,7 @@ export async function deploymentMeta(
   const retention = retentionSettingsFromMeta(meta, env);
   const lastError = meta.get(CLEANUP_META_KEYS.lastError) ?? '';
   return {
+    appVersion: pkg.version,
     version: env.VERSION,
     serverUrl: `${origin}/`,
     hubTransports: AVAILABLE_TRANSPORTS,

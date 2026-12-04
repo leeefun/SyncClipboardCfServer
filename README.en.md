@@ -115,7 +115,7 @@ Install the official client from [SyncClipboard Releases](https://github.com/Jer
 | **Server URL** | Your Worker URL, e.g. `https://clip.example.com` (must start with `https://`, no trailing slash) |
 | **Username / Password** | Matches your `USERNAME` and `PASSWORD` Cloudflare Secrets |
 
-The server is single-space (matching upstream): devices sharing the same URL and credentials share one clipboard and history; deploy separate Workers for multi-user isolation. `/api/version` returns `3.3.0-beta1` from `wrangler.toml`, and `v3.3.x` capabilities are negotiated via `GET /api/capabilities`.
+The server is single-space (matching upstream): devices sharing the same URL and credentials share one clipboard and history; deploy separate Workers for multi-user isolation. `/api/version` returns `3.3.5` from `wrangler.toml`, and `v3.3.x` capabilities are negotiated via `GET /api/capabilities`.
 
 ## Web UI Preview
 

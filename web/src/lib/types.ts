@@ -64,6 +64,7 @@ export interface Retention {
 }
 
 export interface DeploymentInfo {
+  appVersion?: string;
   version: string;
   serverUrl: string;
   hubTransports: { transport: string; transferFormats: string[] }[];

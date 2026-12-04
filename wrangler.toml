@@ -29,11 +29,8 @@ new_sqlite_classes = ["SyncClipboardHub"]
 
 # 公开变量
 [vars]
-# /api/version 返回值 = 上游基线编译后真实会返回的那个串。唯一事实源是上游
-# src/Directory.Build.props 的 VersionPrefix/VersionSuffix，与本仓库自己的 package.json 版本
-# 是两套互不相干的编号，切勿"顺手对齐"。功能上无影响：官方客户端只要求 >= 3.1.1，且版本解析
-# 失败时该检查被静默跳过。跟版规则：仅当上游改动版本事实源时才改这里，并同步 docs/protocol.md §10。
-VERSION = "3.3.0-beta1"
+# /api/version 返回值：对齐上游 src/Directory.Build.props 的协议基线版本（与 package.json 自身版本独立）。
+VERSION = "3.3.5"
 # 历史保留策略（对齐上游 AppSettings.MaxSavedHistoryCount / HistoryRetentionMinutes）。
 # 可被同名 GitHub 仓库变量覆盖（不配则用这里的默认值，下游 src/cleanup.ts）。
 # ⚠️ 保留期的上游语义是「0 = 不限制」：默认不做按时间的清理，只由条数上限兜底。

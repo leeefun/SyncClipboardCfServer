@@ -11,7 +11,7 @@
 }
 .app[data-pane="open"] { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--pane-w); }
 
-.main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; container: main / inline-size; }
 /* 滚动区本身是个容器：卡片排几列、概览显示几张，看的是**它此刻有多宽**（详情面板打开会占掉一块），不是视口多宽 */
 .scroller { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px var(--gutter) 120px; scroll-padding-top: 64px; container: scroller / inline-size; }
 .scroller > * { max-width: var(--content-max); margin-inline: auto; }
@@ -187,32 +187,37 @@
   .app[data-nav="true"] .scrim { display: block; position: fixed; inset: 0; z-index: 35; background: var(--overlay); animation: fade-in 200ms; }
   .sidebar__close { display: inline-grid; }
   /* 抽屉的入口：≥861px 侧栏常驻，不需要；≤860px 底部标签栏的「更多」已经能打开它，顶栏再放一个是重复 —— 让出的位置给「复制最近一条 / 粘贴」 */
-  .topbar { gap: 8px; padding-top: 10px; transition: margin-top 220ms var(--ease); }
-  .topbar__tools .chip-btn__label, .topbar__tools .chip-btn > svg:last-child { display: none; }
-  .topbar__tools .chip-btn { padding: 0 10px; }
-  .topbar__new span { display: none; }
-  .topbar__new { padding: 0 12px; }
-  .search { flex-basis: 0; }
-  .search__hint { display: none; }
+  .topbar { padding-top: 10px; transition: margin-top 220ms var(--ease); }
   .summary { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
   .stat { min-height: 64px; padding: 10px 12px; }
   .stat__value { font-size: 19px; }
   .pane { width: 100vw; }
   .batch { bottom: calc(12px + env(safe-area-inset-bottom)); }
 }
-@media (max-width: 560px) {
-  /* 手机：搜索独占第一行的主要宽度，范围/排序/密度/刷新换到第二行（横向可滚），不压缩搜索框 */
+
+/* 顶栏与批量条按主区 .main 的实际宽度响应（宽屏三栏打开详情面板时 .main 会被挤窄，不能只看视口宽度） */
+@container main (max-width: 840px) {
+  .topbar { gap: 8px; }
+  .topbar__tools .chip-btn__label, .topbar__tools .chip-btn > svg:last-child { display: none; }
+  .topbar__tools .chip-btn { padding: 0 10px; }
+  .topbar__new span { display: none; }
+  .topbar__new { padding: 0 12px; }
+  .search { flex-basis: 0; }
+  .search__hint { display: none; }
+}
+@container main (max-width: 600px) {
+  /* 主区较窄（手机或三栏并排展开详情）：搜索独占第一行主宽度，筛选/排序/密度/刷新折到第二行（横向可滚），不压扁搜索框 */
   .topbar { flex-wrap: wrap; row-gap: 8px; }
   .topbar__menu { order: 0; }
-  .search { order: 1; flex: 1 1 0; }
+  .search { order: 1; flex: 1 1 0; min-width: 120px; }
   .topbar__quick { order: 2; margin-left: 0; }
   .topbar__new { order: 2; margin-left: 0; }
-  .topbar__tools { order: 3; flex: 1 1 100%; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+  .topbar__tools { order: 3; flex: 1 1 100%; overflow-x: auto; scrollbar-width: none; padding: 2px 6px 6px 2px; margin: -2px -6px -4px -2px; }
   .topbar__tools .chip-btn__label { display: inline; }
   .topbar__tools .chip-btn > svg:last-child { display: block; }
   .topbar__tools .chip-btn { padding: 0 12px; }
   .topbar__tools .icon-btn:last-child { margin-left: auto; }
-  /* 手机：批量条只留图标（按钮有 aria-label / title），数量留着 —— 选了几条是这一刻最需要的信息 */
+  /* 窄主区：批量条只留图标（按钮有 aria-label / title），数量留着 —— 选了几条是这一刻最需要的信息 */
   .batch { gap: 2px; padding-right: 8px; }
   .batch .btn span { display: none; }
   .batch .btn { padding: 0 11px; }

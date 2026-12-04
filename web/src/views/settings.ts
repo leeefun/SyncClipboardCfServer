@@ -70,7 +70,7 @@ export function openSettings(ctx: SettingsContext): void {
         { class: 'health__text' },
         h('strong', { text: ok ? '运行正常' : `${warns.length} 项需要关注` }),
         h('ul', null, [...warns.map((w) => h('li', { class: 'health__warn', text: w })), ...notes.map((n) => h('li', { text: n }))]),
-        ok && notes.length === 0 ? h('span', { class: 'health__sub', text: `版本 ${info.version} · 推送${PUSH_TEXT[ctx.push].split('（')[0]} · 时钟正常 · 清理正常` }) : null,
+        ok && notes.length === 0 ? h('span', { class: 'health__sub', text: `${info.appVersion ? `v${info.appVersion}（协议 ${info.version}）` : `版本 ${info.version}`} · 推送${PUSH_TEXT[ctx.push].split('（')[0]} · 时钟正常 · 清理正常` }) : null,
       ),
       h('button', { class: 'btn btn--ghost', type: 'button', onclick: () => void reload() }, icon('refresh', { size: 16 }), '重新读取'),
     );
@@ -95,7 +95,8 @@ export function openSettings(ctx: SettingsContext): void {
       h(
         'dl',
         { class: 'kvs' },
-        kv('服务端版本', info.version),
+        kv('服务端版本', info.appVersion ? `v${info.appVersion}` : info.version),
+        info.appVersion ? kv('兼容协议版本', info.version) : null,
         kv('推送通道', PUSH_TEXT[ctx.push]),
         kv('可用传输', info.hubTransports.map((t) => t.transport).join(' / ') || '—'),
         kv('单文件上传上限', formatSize(info.limits.maxUploadBytes)),

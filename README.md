@@ -115,7 +115,7 @@ npm run deploy
 | **服务器地址** | Worker 地址，如 `https://clip.example.com`（须带 `https://`，末尾不加斜杠） |
 | **用户名 / 密码** | 与 Cloudflare Secrets 中的 `USERNAME` / `PASSWORD` 一致 |
 
-服务端为单空间设计（与官方一致），相同凭据的设备共享同一剪贴板与历史；多用户隔离需部署独立 Worker。`/api/version` 按 `wrangler.toml` 返回 `3.3.0-beta1`，新特性由客户端通过 `GET /api/capabilities` 自动协商。
+服务端为单空间设计（与官方一致），相同凭据的设备共享同一剪贴板与历史；多用户隔离需部署独立 Worker。`/api/version` 按 `wrangler.toml` 返回 `3.3.5`，新特性由客户端通过 `GET /api/capabilities` 自动协商。
 
 ## Web UI 预览
 
