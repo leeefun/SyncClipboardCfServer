@@ -146,3 +146,232 @@ describe('/ui/api/activity · 按天分桶（毫秒时间戳必须换算成秒�
     expect(body.days.at(-1)!.total).toBe(1);
   });
 });
+
+describe('UI API · tags & title（列表/搜索/筛选/校验/写路径）', () => {
+  function makeMockEnv() {
+    const broadcasts: unknown[] = [];
+    const env = {
+      DB: createSqliteD1(SCHEMA) as unknown as D1Database,
+      R2: {} as unknown as R2Bucket,
+      HUB: {
+        idFromName: () => 'hub',
+        get: () => ({
+          fetch: async (_url: string, init?: RequestInit) => {
+            if (typeof init?.body === 'string') broadcasts.push(JSON.parse(init.body));
+            return new Response('ok');
+          },
+        }),
+      } as unknown as DurableObjectNamespace,
+      VERSION: 'test',
+      MAX_SAVED_HISTORY_COUNT: '1000',
+      HISTORY_RETENTION_MINUTES: '10080',
+      USERNAME: 'admin',
+      PASSWORD: 'admin',
+      UI_ENABLED: 'true',
+    } as unknown as Bindings;
+    return { env, db: new HistoryDb(env.DB), broadcasts };
+  }
+
+  async function uiCall(env: Bindings, method: string, path: string, body?: unknown): Promise<Response> {
+    const app = createUiRoutes();
+    return app.fetch(
+      new Request(`http://test${path}`, {
+        method,
+        headers: {
+          authorization: AUTH,
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+      env,
+      { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext,
+    );
+  }
+
+  it('列表 SELECT 包含 Tags/Title，正确处理 Tags="" 哨兵，且支持 Title 搜索与 tags/onlyUntagged 筛选', async () => {
+    const { env, db } = makeMockEnv();
+    const now = Date.now();
+    await db.insert({
+      userId: 'default_user',
+      type: ProfileType.Text,
+      text: 'legacy body',
+      size: 11,
+      transferDataFile: '',
+      filePaths: [],
+      hash: 'T_LEGACY',
+      createTime: now - 3000,
+      lastAccessed: now - 3000,
+      lastModified: now - 3000,
+      stared: false,
+      pinned: false,
+      tags: null,
+      title: null,
+      version: 0,
+      isDeleted: false,
+    });
+    await db.insert({
+      userId: 'default_user',
+      type: ProfileType.Text,
+      text: 'cleared body',
+      size: 12,
+      transferDataFile: '',
+      filePaths: [],
+      hash: 'T_CLEARED',
+      createTime: now - 2000,
+      lastAccessed: now - 2000,
+      lastModified: now - 2000,
+      stared: false,
+      pinned: false,
+      tags: [],
+      title: '',
+      version: 0,
+      isDeleted: false,
+    });
+    await db.insert({
+      userId: 'default_user',
+      type: ProfileType.Text,
+      text: 'tagged body',
+      size: 11,
+      transferDataFile: '',
+      filePaths: [],
+      hash: 'T_TAGGED',
+      createTime: now - 1000,
+      lastAccessed: now - 1000,
+      lastModified: now - 1000,
+      stared: false,
+      pinned: false,
+      tags: ['beta', 'alpha'],
+      title: 'Cafe\u0301 Guide',
+      version: 0,
+      isDeleted: false,
+    });
+
+    const listRes = await uiCall(env, 'GET', '/ui/api/history');
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      total: number;
+      items: { hash: string; tags: string[] | null; title: string | null }[];
+    };
+    expect(listBody.total).toBe(3);
+    const byHash = new Map(listBody.items.map((i) => [i.hash, i]));
+    expect(byHash.get('T_LEGACY')?.tags).toBeNull();
+    expect(byHash.get('T_LEGACY')?.title).toBeNull();
+    expect(byHash.get('T_CLEARED')?.tags).toEqual([]);
+    expect(byHash.get('T_CLEARED')?.title).toBe('');
+    expect(byHash.get('T_TAGGED')?.tags).toEqual(['alpha', 'beta']);
+    expect(byHash.get('T_TAGGED')?.title).toBe('Caf\u00e9 Guide');
+
+    // UI search matches NFC-normalized Title
+    const titleSearch = await uiCall(
+      env,
+      'GET',
+      `/ui/api/history?search=${encodeURIComponent('cafe\u0301')}`,
+    );
+    expect(titleSearch.status).toBe(200);
+    const titleBody = (await titleSearch.json()) as { items: { hash: string }[] };
+    expect(titleBody.items.map((i) => i.hash)).toEqual(['T_TAGGED']);
+
+    // tags filter & onlyUntagged filter
+    const tagFilter = await uiCall(
+      env,
+      'GET',
+      `/ui/api/history?tags=${encodeURIComponent(JSON.stringify(['beta']))}`,
+    );
+    expect(tagFilter.status).toBe(200);
+    expect(((await tagFilter.json()) as { items: { hash: string }[] }).items.map((i) => i.hash)).toEqual([
+      'T_TAGGED',
+    ]);
+
+    const untaggedFilter = await uiCall(env, 'GET', '/ui/api/history?onlyUntagged=true');
+    expect(untaggedFilter.status).toBe(200);
+    expect(
+      ((await untaggedFilter.json()) as { items: { hash: string }[] }).items.map((i) => i.hash).sort(),
+    ).toEqual(['T_CLEARED', 'T_LEGACY']);
+
+    // Invalid tags / combined filter → 400
+    expect((await uiCall(env, 'GET', '/ui/api/history?tags=not-json')).status).toBe(400);
+    expect(
+      (
+        await uiCall(
+          env,
+          'GET',
+          `/ui/api/history?tags=${encodeURIComponent(JSON.stringify(['alpha']))}&onlyUntagged=true`,
+        )
+      ).status,
+    ).toBe(400);
+  });
+
+  it('PATCH / POST / batch-update 支持 tags/title，且将校验错误映射为 HTTP 400', async () => {
+    const { env, broadcasts } = makeMockEnv();
+
+    // POST /ui/api/history with tags & title
+    const created = await uiCall(env, 'POST', '/ui/api/history', {
+      text: 'hello ui tags',
+      tags: [' work ', 'alpha'],
+      title: '  My Title  ',
+    });
+    expect(created.status).toBe(200);
+    const item = (await created.json()) as { hash: string; tags: string[] | null; title: string | null };
+    expect(item.tags).toEqual(['alpha', 'work']);
+    expect(item.title).toBe('My Title');
+
+    // Invalid tags / title on POST → 400
+    expect(
+      (await uiCall(env, 'POST', '/ui/api/history', { text: 'bad tag', tags: ['a\nb'] })).status,
+    ).toBe(400);
+    expect(
+      (await uiCall(env, 'POST', '/ui/api/history', { text: 'bad title', title: 'line1\nline2' })).status,
+    ).toBe(400);
+
+    // PATCH tags & title
+    const patched = await uiCall(env, 'PATCH', `/ui/api/history/Text/${item.hash}`, {
+      tags: ['updated'],
+      title: 'Updated Title',
+    });
+    expect(patched.status).toBe(200);
+    const patchedItem = (await patched.json()) as { tags: string[] | null; title: string | null };
+    expect(patchedItem.tags).toEqual(['updated']);
+    expect(patchedItem.title).toBe('Updated Title');
+
+    // PATCH clear tags=[] and title=""
+    const cleared = await uiCall(env, 'PATCH', `/ui/api/history/Text/${item.hash}`, {
+      tags: [],
+      title: '',
+    });
+    expect(cleared.status).toBe(200);
+    const clearedItem = (await cleared.json()) as { tags: string[] | null; title: string | null };
+    expect(clearedItem.tags).toEqual([]);
+    expect(clearedItem.title).toBe('');
+
+    // PATCH invalid tags / title → 400
+    const badTagPatch = await uiCall(env, 'PATCH', `/ui/api/history/Text/${item.hash}`, {
+      tags: ['a\nb'],
+    });
+    expect(badTagPatch.status).toBe(400);
+    const badTitlePatch = await uiCall(env, 'PATCH', `/ui/api/history/Text/${item.hash}`, {
+      title: 'x'.repeat(257),
+    });
+    expect(badTitlePatch.status).toBe(400);
+
+    // batch-update tags & title + validation 400
+    const batch = await uiCall(env, 'POST', '/ui/api/history/batch-update', {
+      items: [{ type: 'Text', hash: item.hash }],
+      update: { tags: ['batch'], title: 'Batch Title' },
+    });
+    expect(batch.status).toBe(200);
+    expect(await batch.json()).toEqual({ updated: 1, failed: 0 });
+    expect(broadcasts.length).toBeGreaterThan(0);
+
+    const detail = await uiCall(env, 'GET', `/ui/api/history/Text/${item.hash}`);
+    expect(detail.status).toBe(200);
+    const detailBody = (await detail.json()) as { tags: string[] | null; title: string | null };
+    expect(detailBody.tags).toEqual(['batch']);
+    expect(detailBody.title).toBe('Batch Title');
+
+    const badBatch = await uiCall(env, 'POST', '/ui/api/history/batch-update', {
+      items: [{ type: 'Text', hash: item.hash }],
+      update: { title: 'bad\nbreak' },
+    });
+    expect(badBatch.status).toBe(400);
+  });
+});

@@ -153,3 +153,231 @@ describe('协议路径：哈希查找是点查，不是把该类型的行逐行�
   });
 });
 
+
+import {
+  HISTORY_TAG_MAX_COUNT,
+  HISTORY_TAG_MAX_NAME_LENGTH,
+  HistoryTagValidationError,
+  applyHistoryTags,
+  normalizeHistoryTags,
+  normalizeTagName,
+} from '../src/historyTags';
+import {
+  HISTORY_TITLE_MAX_LENGTH,
+  HistoryTitleValidationError,
+  normalizeHistoryTitle,
+} from '../src/historyTitles';
+import {
+  classifyStoredProfile,
+  entityToDto,
+  entityToUpdateDto,
+  historyDtoToJson,
+  parseHistoryRecordUpdateDto,
+  parseProfileDto,
+  profileDtoToJson,
+  serverCapabilitiesToJson,
+  updateDtoToJson,
+} from '../src/serialization';
+import { ProfileTypeFilter } from '../src/types';
+
+describe('historyTags / historyTitles 校验与规范化', () => {
+  it('HistoryTags: NFC 归一、去重、Ordinal 排序、64 rune / 32 条上限、拒绝控制符与孤代理', () => {
+    expect(normalizeTagName('  e\u0301  ')).toBe('\u00e9');
+    expect(normalizeHistoryTags(['b', 'a', ' a ', 'B'])).toEqual(['B', 'a', 'b']);
+    expect(normalizeTagName('🔥'.repeat(HISTORY_TAG_MAX_NAME_LENGTH))).toHaveLength(HISTORY_TAG_MAX_NAME_LENGTH * 2);
+    expect(() => normalizeTagName('🔥'.repeat(HISTORY_TAG_MAX_NAME_LENGTH + 1))).toThrow(HistoryTagValidationError);
+    expect(() => normalizeTagName('   ')).toThrow(HistoryTagValidationError);
+    expect(() => normalizeTagName('a\nb')).toThrow(HistoryTagValidationError);
+    expect(() => normalizeTagName('a\u2028b')).toThrow(HistoryTagValidationError);
+    expect(() => normalizeTagName('a\uD800b')).toThrow(HistoryTagValidationError);
+
+    const maxTags = Array.from({ length: HISTORY_TAG_MAX_COUNT }, (_, i) => `t${i}`);
+    expect(normalizeHistoryTags(maxTags)).toHaveLength(HISTORY_TAG_MAX_COUNT);
+    expect(() => normalizeHistoryTags([...maxTags, 'extra'])).toThrow(HistoryTagValidationError);
+    expect(applyHistoryTags(['a', 'b'], ['c', 'a'], ['b'])).toEqual(['a', 'c']);
+  });
+
+  it('HistoryTitles: null/空串区分、NFC、256 rune 上限与四类错误码', () => {
+    expect(normalizeHistoryTitle(null)).toBeNull();
+    expect(normalizeHistoryTitle(undefined)).toBeNull();
+    expect(normalizeHistoryTitle('')).toBe('');
+    expect(normalizeHistoryTitle('   ')).toBe('');
+    expect(normalizeHistoryTitle('  e\u0301  ')).toBe('\u00e9');
+    expect(normalizeHistoryTitle('🔥'.repeat(HISTORY_TITLE_MAX_LENGTH))).toHaveLength(HISTORY_TITLE_MAX_LENGTH * 2);
+
+    const expectErr = (input: string, code: string) => {
+      try {
+        normalizeHistoryTitle(input);
+        throw new Error('expected throw');
+      } catch (err) {
+        expect(err).toBeInstanceOf(HistoryTitleValidationError);
+        expect((err as HistoryTitleValidationError).error).toBe(code);
+      }
+    };
+    expectErr('a'.repeat(HISTORY_TITLE_MAX_LENGTH + 1), 'TooLong');
+    expectErr('a\nb', 'LineBreak');
+    expectErr('a\u0085b', 'LineBreak');
+    expectErr('a\u2029b', 'LineBreak');
+    expectErr('a\u0007b', 'ControlCharacter');
+    expectErr('a\uD800b', 'InvalidCharacter');
+  });
+});
+
+describe('D1 数据层：tags / title 持久化、回填、查询与保护', () => {
+  it('区分 unknown(null) 与 explicitly cleared([] / "")，并支持陈旧版本元数据回填', async () => {
+    const { db } = setup();
+    await db.insert(record('H1', { version: 5, lastModified: now }));
+    const loaded = await db.getByTypeAndHash(ProfileType.Text, 'H1');
+    expect(loaded?.tags).toBeNull();
+    expect(loaded?.title).toBeNull();
+
+    // 陈旧版本（version=1 < 5）携带非空 tags/title → 回填成功，但 updated=false
+    const backfilled = await db.updateHistory(ProfileType.Text, 'H1', {
+      version: 1,
+      lastModified: new Date(now).toISOString(),
+      tags: ['work'],
+      title: 'My Note',
+    });
+    expect(backfilled.updated).toBe(false);
+    expect(backfilled.backfilled).toBe(true);
+    expect(backfilled.entity?.tags).toEqual(['work']);
+    expect(backfilled.entity?.title).toBe('My Note');
+
+    // 显式清空 tags=[] 与 title=""
+    const cleared = await db.updateHistory(ProfileType.Text, 'H1', {
+      version: 6,
+      lastModified: new Date(now + 1000).toISOString(),
+      tags: [],
+      title: '',
+    });
+    expect(cleared.updated).toBe(true);
+    expect(cleared.entity?.tags).toEqual([]);
+    expect(cleared.entity?.title).toBe('');
+
+    // 已显式清空（[] / ""）后，陈旧请求不再回填
+    const noBackfill = await db.updateHistory(ProfileType.Text, 'H1', {
+      version: 1,
+      lastModified: new Date(now + 1000).toISOString(),
+      tags: ['stale'],
+      title: 'Stale Title',
+    });
+    expect(noBackfill.updated).toBe(false);
+    expect(noBackfill.backfilled).toBe(false);
+    expect(noBackfill.entity?.tags).toEqual([]);
+    expect(noBackfill.entity?.title).toBe('');
+  });
+
+  it('queryList 支持 tags、onlyUntagged、冲突报错、searchTitles（含 NFC 与长串/字面 %）', async () => {
+    const { db } = setup();
+    await db.insert(record('R1', { text: 'hello 100% world', tags: ['alpha', 'beta'], title: 'Cafe\u0301 Guide' }));
+    await db.insert(record('R2', { text: 'plain item', tags: [], title: null }));
+    await db.insert(record('R3', { text: 'legacy item', tags: null, title: '' }));
+
+    const byTag = await db.queryList({
+      page: 1,
+      types: ProfileTypeFilter.All,
+      sortByLastAccessed: false,
+      tags: ['beta', 'missing'],
+    });
+    expect(byTag.map((r) => r.hash)).toEqual(['R1']);
+
+    const untagged = await db.queryList({
+      page: 1,
+      types: ProfileTypeFilter.All,
+      sortByLastAccessed: false,
+      onlyUntagged: true,
+    });
+    expect(untagged.map((r) => r.hash).sort()).toEqual(['R2', 'R3']);
+
+    await expect(
+      db.queryList({
+        page: 1,
+        types: ProfileTypeFilter.All,
+        sortByLastAccessed: false,
+        tags: ['alpha'],
+        onlyUntagged: true,
+      }),
+    ).rejects.toThrow(/cannot be combined/i);
+
+    const literalPct = await db.queryList({
+      page: 1,
+      types: ProfileTypeFilter.All,
+      sortByLastAccessed: false,
+      searchText: '100%',
+    });
+    expect(literalPct.map((r) => r.hash)).toEqual(['R1']);
+
+    const titleHit = await db.queryList({
+      page: 1,
+      types: ProfileTypeFilter.All,
+      sortByLastAccessed: false,
+      searchText: 'cafe\u0301',
+      searchTitles: true,
+    });
+    expect(titleHit.map((r) => r.hash)).toEqual(['R1']);
+
+    const titleMiss = await db.queryList({
+      page: 1,
+      types: ProfileTypeFilter.All,
+      sortByLastAccessed: false,
+      searchText: 'cafe\u0301',
+      searchTitles: false,
+    });
+    expect(titleMiss).toEqual([]);
+  });
+
+  it('自动清理保护：protectTagged 与 protectTitled 分别跳过带标签与带标题记录', async () => {
+    const { db } = setup();
+    const old = now - 60_000;
+    await db.insert(record('P_PLAIN', { lastModified: old, lastAccessed: old, tags: [], title: '' }));
+    await db.insert(record('P_TAGGED', { lastModified: old, lastAccessed: old, tags: ['keep'], title: null }));
+    await db.insert(record('P_TITLED', { lastModified: old, lastAccessed: old, tags: null, title: 'Keep Me' }));
+
+    const deleted = await db.softDeleteExpiredRecords(now, now, 10, {
+      protectTagged: true,
+      protectTitled: true,
+    });
+    expect(deleted.map((r) => r.hash)).toEqual(['P_PLAIN']);
+  });
+});
+
+describe('DTO 序列化：ProfileDto.syncedAt、UpdateDto WhenWritingNull 与 ServerCapabilitiesDto', () => {
+  it('syncedAt / tags / title / capabilities 严格对齐上游 JSON 契约', () => {
+    const profileJson = profileDtoToJson({
+      type: ProfileType.Text,
+      hash: 'ABC',
+      text: 'hi',
+      hasData: false,
+      dataName: null,
+      syncedAt: '2026-10-09T13:37:47+08:00',
+    });
+    expect(JSON.parse(profileJson).syncedAt).toBe('2026-10-09T13:37:47+08:00');
+    expect(classifyStoredProfile(profileJson)).toBe('ok');
+    expect(classifyStoredProfile(JSON.stringify({ type: 'Text', syncedAt: 'not-a-date' }))).toBe('corrupt');
+    expect(parseProfileDto(profileJson).syncedAt).toBe('2026-10-09T13:37:47+08:00');
+
+    const unknownRec = record('U1', { tags: null, title: null });
+    const recordJson = JSON.parse(historyDtoToJson(entityToDto(unknownRec)));
+    expect(recordJson.tags).toBeNull();
+    expect(recordJson.title).toBeNull();
+
+    const updateJsonUnknown = JSON.parse(updateDtoToJson(entityToUpdateDto(unknownRec)));
+    expect('tags' in updateJsonUnknown).toBe(false);
+    expect('title' in updateJsonUnknown).toBe(false);
+
+    const clearedRec = record('U2', { tags: [], title: '' });
+    const updateJsonCleared = JSON.parse(updateDtoToJson(entityToUpdateDto(clearedRec)));
+    expect(updateJsonCleared.tags).toEqual([]);
+    expect(updateJsonCleared.title).toBe('');
+
+    const parsedPatch = parseHistoryRecordUpdateDto(JSON.stringify({ tags: [' b ', 'a'], title: '  hello  ' }));
+    expect(parsedPatch.tags).toEqual(['a', 'b']);
+    expect(parsedPatch.title).toBe('hello');
+
+    expect(JSON.parse(serverCapabilitiesToJson({ historySync: true, historyTags: true, historyTitle: true }))).toEqual({
+      historySync: true,
+      historyTags: true,
+      historyTitle: true,
+    });
+  });
+});

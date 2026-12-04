@@ -11,6 +11,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Hono } from 'hono';
 import { parseHistoryRecordUpdateDto, parseProfileDto, historySizeMB } from '../src/serialization';
+import worker from '../src/index';
 import { createHistoryRoutes } from '../src/routes/history';
 import { createWebdavRoutes } from '../src/routes/webdav';
 import { createUiRoutes } from '../src/ui/routes';
@@ -697,3 +698,304 @@ describe('PATCH 冲突：409 payload 是服务器当前值（HistoryRecordUpdate
   });
 });
 
+
+// ============================================================ #578 (tags), #619 (title), /api/capabilities
+describe('#578 / #619 · /api/capabilities、tags、title、PATCH 200 与冲突回填广播', () => {
+  const BASIC = 'Basic ' + Buffer.from('admin:admin').toString('base64');
+
+  function makeBroadcastHarness() {
+    const db = createSqliteD1(SCHEMA);
+    const bucket = new FakeR2Bucket();
+    const broadcasts: Array<{ target: string; payloads: unknown[] }> = [];
+    const env = {
+      DB: db as unknown as D1Database,
+      R2: bucket as unknown as R2Bucket,
+      HUB: {
+        idFromName: () => 'hub',
+        get: () => ({
+          fetch: async (_url: string, init?: RequestInit) => {
+            if (typeof init?.body === 'string') {
+              broadcasts.push(JSON.parse(init.body) as { target: string; payloads: unknown[] });
+            }
+            return new Response('');
+          },
+        }),
+      } as unknown as DurableObjectNamespace,
+      VERSION: 'test',
+      MAX_SAVED_HISTORY_COUNT: '1000',
+      HISTORY_RETENTION_MINUTES: '43200',
+      USERNAME: 'admin',
+      PASSWORD: 'admin',
+    } as unknown as Bindings;
+    return {
+      env,
+      history: createHistoryRoutes(),
+      broadcasts,
+      exec: (sql: string) => db.exec(sql),
+    };
+  }
+
+  function rawMultipart(entries: Array<[string, string]>): { body: Uint8Array; contentType: string } {
+    const boundary = 'tags-title-boundary';
+    const chunks: Uint8Array[] = [];
+    for (const [k, v] of entries) {
+      chunks.push(enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name=${k}\r\n\r\n${v}\r\n`));
+    }
+    chunks.push(enc.encode(`--${boundary}--\r\n`));
+    return { body: concat(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+  }
+
+  async function postInlineText(
+    h: ReturnType<typeof makeBroadcastHarness>,
+    text: string,
+    extra: Array<[string, string]> = [],
+  ): Promise<{ res: Response; hash: string }> {
+    const hash = await sha256Hex(text);
+    const now = new Date().toISOString();
+    const extraKeys = new Set(extra.map(([k]) => k.toLowerCase()));
+    const defaults: Array<[string, string]> = [
+      ['hash', hash],
+      ['type', 'Text'],
+      ['text', text],
+      ['size', String(text.length)],
+      ['version', '0'],
+      ['isDeleted', 'false'],
+      ['createTime', now],
+      ['lastModified', now],
+      ['lastAccessed', now],
+    ];
+    const base: Array<[string, string]> = [
+      ...defaults.filter(([k]) => !extraKeys.has(k.toLowerCase())),
+      ...extra,
+    ];
+    const { body, contentType } = rawMultipart(base);
+    const res = await send(h.history, h.env, '/api/history', {
+      method: 'POST',
+      headers: { 'content-type': contentType },
+      body,
+    });
+    return { res, hash };
+  }
+
+  it('GET /api/capabilities：无凭据 401；有凭据 200 返回三项能力且路径大小写不敏感', async () => {
+    const h = makeBroadcastHarness();
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+
+    const unauth = await worker.fetch(new Request('http://127.0.0.1/api/capabilities'), h.env, ctx);
+    expect(unauth.status).toBe(401);
+
+    const ok = await worker.fetch(
+      new Request('http://127.0.0.1/api/capabilities', { headers: { authorization: BASIC } }),
+      h.env,
+      ctx,
+    );
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('content-type') ?? '').toContain('application/json');
+    expect(await ok.json()).toEqual({ historySync: true, historyTags: true, historyTitle: true });
+
+    const upper = await worker.fetch(
+      new Request('http://127.0.0.1/API/CAPABILITIES', { headers: { authorization: BASIC } }),
+      h.env,
+      ctx,
+    );
+    expect(upper.status).toBe(200);
+    expect(await upper.json()).toEqual({ historySync: true, historyTags: true, historyTitle: true });
+  });
+
+  it('POST /api/history：tags 与 title 规范化、省略保留 null、空值清空、重复 tags 字段 400、非法值 400', async () => {
+    const h = makeBroadcastHarness();
+
+    // 1. 省略 tags/title → DTO 输出 tags:null, title:null
+    const r1 = await postInlineText(h, 'omitted-meta');
+    expect(r1.res.status).toBe(200);
+    expect(await r1.res.json()).toMatchObject({ tags: null, title: null });
+
+    // 2. 合法 tags + title → 规范化/去重/排序
+    const r2 = await postInlineText(h, 'with-meta', [
+      ['tags', JSON.stringify(['  zeta  ', 'alpha', 'alpha'])],
+      ['title', '  Hello Title  '],
+    ]);
+    expect(r2.res.status).toBe(200);
+    expect(await r2.res.json()).toMatchObject({ tags: ['alpha', 'zeta'], title: 'Hello Title' });
+
+    // 3. 重复 tags 表单字段 → 400（JsonStringArrayFormBinder / D004）
+    const dup = await postInlineText(h, 'dup-tags', [
+      ['tags', '["a"]'],
+      ['tags', '["b"]'],
+    ]);
+    expect(dup.res.status).toBe(400);
+
+    // 4. 非法 tags JSON / 控制字符 / 超数量 / 非法 title → 400
+    for (const bad of [
+      [['tags', 'not-json']] as Array<[string, string]>,
+      [['tags', '[123]']] as Array<[string, string]>,
+      [['tags', JSON.stringify(['bad\nline'])]] as Array<[string, string]>,
+      [['tags', JSON.stringify(['bad\u0085c1'])]] as Array<[string, string]>,
+      [['tags', JSON.stringify(Array.from({ length: 33 }, (_, i) => `t${i}`))]] as Array<[string, string]>,
+      [['title', 'line1\nline2']] as Array<[string, string]>,
+      [['title', 'a'.repeat(257)]] as Array<[string, string]>,
+      [['title', 'bad\u0080ctrl']] as Array<[string, string]>,
+    ]) {
+      const res = await postInlineText(h, `bad-${Math.random()}`, bad);
+      expect(res.res.status, `POST ${JSON.stringify(bad)} 应 400`).toBe(400);
+    }
+  });
+
+  it('PATCH 200 返回 HistoryRecordUpdateDto（WhenWritingNull）+ 冲突回填触发 RemoteHistoryChanged 广播', async () => {
+    const h = makeBroadcastHarness();
+    const { hash } = await postInlineText(h, 'patch-meta-target');
+    h.broadcasts.length = 0;
+
+    // 1. 合法 PATCH（未设 tags/title）→ 200 JSON，且 tags/title 因 WhenWritingNull 省略
+    const ok1 = await send(h.history, h.env, `/api/history/Text/${hash}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ version: 1, starred: true }),
+    });
+    expect(ok1.status).toBe(200);
+    const body1 = (await ok1.json()) as Record<string, unknown>;
+    expect(body1).toMatchObject({ version: 1, starred: true });
+    expect('tags' in body1).toBe(false);
+    expect('title' in body1).toBe(false);
+    expect(h.broadcasts.length).toBe(1);
+
+    // 2. 陈旧版本冲突（version: 0 < 1）但携带 tags & title → 回填缺失元数据 + 409 payload 含回填值 + 广播
+    h.broadcasts.length = 0;
+    const backfill = await send(h.history, h.env, `/api/history/Text/${hash}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ version: 0, starred: false, tags: ['work'], title: 'Backfilled' }),
+    });
+    expect(backfill.status).toBe(409);
+    const body2 = (await backfill.json()) as Record<string, unknown>;
+    expect(body2).toMatchObject({ version: 1, starred: true, tags: ['work'], title: 'Backfilled' });
+    expect(h.broadcasts.length).toBe(1);
+    expect(h.broadcasts[0]).toMatchObject({
+      target: 'RemoteHistoryChanged',
+      payloads: [expect.objectContaining({ hash, tags: ['work'], title: 'Backfilled' })],
+    });
+
+    // 3. 显式清空 tags=[] 与 title="" → 200 JSON 保留 tags:[] 与 title:""（非 null，不省略）
+    const cleared = await send(h.history, h.env, `/api/history/Text/${hash}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ version: 2, tags: [], title: '' }),
+    });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toMatchObject({ version: 2, tags: [], title: '' });
+
+    // 4. 已显式清空（tags=[] / title=""）后再次陈旧冲突 → 不再回填、不广播
+    h.broadcasts.length = 0;
+    const noBackfill = await send(h.history, h.env, `/api/history/Text/${hash}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ version: 1, tags: ['re-add'], title: 'Re-add' }),
+    });
+    expect(noBackfill.status).toBe(409);
+    expect(await noBackfill.json()).toMatchObject({ version: 2, tags: [], title: '' });
+    expect(h.broadcasts.length).toBe(0);
+
+    // 5. PATCH 非法 tags/title → 400
+    const badPatch = await send(h.history, h.env, `/api/history/Text/${hash}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ version: 3, title: 'bad\nline' }),
+    });
+    expect(badPatch.status).toBe(400);
+  });
+
+  it('POST /api/history 覆盖更新保留已有 tags/title，且陈旧版本可回填并广播', async () => {
+    const h = makeBroadcastHarness();
+    const { hash } = await postInlineText(h, 'upsert-preserve');
+    h.broadcasts.length = 0;
+
+    // 1. 先推进到 version=2（无 tags/title）
+    await send(h.history, h.env, `/api/history/Text/${hash}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ version: 2, starred: true }),
+    });
+    h.broadcasts.length = 0;
+
+    // 2. 陈旧 POST（version=1）携带 tags & title → 回填并广播
+    const stalePost = await postInlineText(h, 'upsert-preserve', [
+      ['version', '1'],
+      ['tags', '["keep"]'],
+      ['title', 'Keep Title'],
+    ]);
+    expect(stalePost.res.status).toBe(200);
+    expect(await stalePost.res.json()).toMatchObject({ version: 2, tags: ['keep'], title: 'Keep Title' });
+    expect(h.broadcasts.length).toBe(1);
+
+    // 3. 新版本 POST（version=5）省略 tags/title → 保留已有 tags & title
+    const newerPost = await postInlineText(h, 'upsert-preserve', [['version', '5']]);
+    expect(newerPost.res.status).toBe(200);
+    expect(await newerPost.res.json()).toMatchObject({ version: 5, tags: ['keep'], title: 'Keep Title' });
+  });
+
+  it('POST /api/history/query：Tags、OnlyUntagged、SearchTitles、>48B SearchText、重复 Tags 400 与 D1 参数上限守卫', async () => {
+    const h = makeBroadcastHarness();
+    const longText = 'prefix-' + 'a'.repeat(60) + '-50%_literal';
+    await postInlineText(h, longText, [
+      ['tags', '["dev", "cf"]'],
+      ['title', 'Café Release Notes'],
+    ]);
+    await postInlineText(h, 'plain-untagged', [['tags', '[]']]);
+    await postInlineText(h, 'legacy-null-tags');
+
+    const queryMultipart = async (entries: Array<[string, string]>) => {
+      const { body, contentType } = rawMultipart([['Page', '1'], ['Types', 'All'], ...entries]);
+      return await send(h.history, h.env, '/api/history/query', {
+        method: 'POST',
+        headers: { 'content-type': contentType },
+        body,
+      });
+    };
+
+    // 1. Tags 精确匹配
+    const byTag = await queryMultipart([['Tags', '["cf"]']]);
+    expect(byTag.status).toBe(200);
+    expect(((await byTag.json()) as Array<{ text: string }>).map((r) => r.text)).toEqual([longText]);
+
+    // 2. OnlyUntagged=true 命中 null 与 []
+    const untagged = await queryMultipart([['OnlyUntagged', 'true']]);
+    expect(untagged.status).toBe(200);
+    expect(((await untagged.json()) as Array<{ text: string }>).map((r) => r.text).sort()).toEqual([
+      'legacy-null-tags',
+      'plain-untagged',
+    ]);
+
+    // 3. Tags + OnlyUntagged=true 冲突 → 400
+    expect((await queryMultipart([['Tags', '["cf"]'], ['OnlyUntagged', 'true']])).status).toBe(400);
+
+    // 4. 重复 Tags 字段（multipart 与 urlencoded）→ 400
+    expect((await queryMultipart([['Tags', '["a"]'], ['Tags', '["b"]']])).status).toBe(400);
+    const dupUrl = await send(h.history, h.env, '/api/history/query', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'Page=1&Tags=%5B%22a%22%5D&Tags=%5B%22b%22%5D',
+    });
+    expect(dupUrl.status).toBe(400);
+
+    // 5. 超出 D1 100-bind-param 守卫（81 个标签）→ 400
+    const tooManyTags = JSON.stringify(Array.from({ length: 81 }, (_, i) => `tag-${i}`));
+    expect((await queryMultipart([['Tags', tooManyTags]])).status).toBe(400);
+
+    // 6. >48 字节 SearchText + %/_ 字面量匹配（D002，不再受 LIKE 50B 限制）
+    const longSearch = await queryMultipart([['SearchText', 'A'.repeat(60) + '-50%_literal']]);
+    expect(longSearch.status).toBe(200);
+    expect(((await longSearch.json()) as Array<{ text: string }>).map((r) => r.text)).toEqual([longText]);
+
+    // 7. SearchTitles=false 不匹配标题；SearchTitles=true 匹配标题（含 NFD→NFC 归一）
+    const titleMiss = await queryMultipart([['SearchText', 'Cafe\u0301 Release']]);
+    expect(titleMiss.status).toBe(200);
+    expect(await titleMiss.json()).toEqual([]);
+
+    const titleHit = await queryMultipart([
+      ['SearchText', 'Cafe\u0301 Release'],
+      ['SearchTitles', 'true'],
+    ]);
+    expect(titleHit.status).toBe(200);
+    expect(((await titleHit.json()) as Array<{ text: string }>).map((r) => r.text)).toEqual([longText]);
+  });
+});

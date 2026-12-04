@@ -82,6 +82,12 @@ describe('基础端点', () => {
     expect(v.startsWith('"')).toBe(false); // 不是 JSON 引号串，否则 AppVersion.TryParse 会失败
     expect(Number(v.split('.')[0])).toBeGreaterThanOrEqual(3);
   });
+  it('GET /api/capabilities 返回服务器能力 JSON', async () => {
+    const res = await req('/api/capabilities');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type') ?? '').toContain('application/json');
+    expect(await res.json()).toEqual({ historySync: true, historyTags: true, historyTitle: true });
+  });
 });
 
 // 2026-09-15 用官方 v3.2.0 服务端发布件 A/B 实测：ASP.NET Core 的路由对**字面段**不区分大小写
@@ -96,6 +102,7 @@ describe('路径字面段大小写（对齐 ASP.NET Core 路由）', () => {
       ['/api/VERSION', '/api/version'],
       ['/API/Version', '/api/version'],
       ['/API/time', '/api/time'],
+      ['/API/CAPABILITIES', '/api/capabilities'],
       ['/SyncClipboard.JSON', '/SyncClipboard.json'],
       ['/syncclipboard.json', '/SyncClipboard.json'],
       ['/FILE/x.txt', '/file/x.txt'],
@@ -606,7 +613,10 @@ describe('历史 API', () => {
       body: JSON.stringify({ version: 1, lastModified: new Date().toISOString(), starred: true }),
     });
     expect(ok.status).toBe(200);
-    expect(await ok.text()).toBe('');
+    const okPayload = await ok.json() as Record<string, unknown>;
+    expect(okPayload).toMatchObject({ starred: true, version: 1 });
+    expect('tags' in okPayload).toBe(false);
+    expect('title' in okPayload).toBe(false);
   });
 
   it('PATCH 不存在 → 404', async () => {
@@ -641,6 +651,40 @@ describe('历史 API', () => {
     const stats = await res.json() as { totalCount: number; activeCount: number };
     expect(stats).toHaveProperty('totalCount');
     expect(stats).toHaveProperty('activeCount');
+  });
+
+  it('POST / PATCH 支持 tags 与 title，重复 tags 表单字段返回 400', async () => {
+    const text = `tags-title-${RUN}`;
+    const hash = sha256(text);
+    const form = new FormData();
+    form.set('hash', hash);
+    form.set('type', 'Text');
+    form.set('text', text);
+    form.set('size', String(text.length));
+    form.set('version', '0');
+    form.set('isDeleted', 'false');
+    form.set('tags', JSON.stringify(['beta', 'alpha']));
+    form.set('title', '  Proto Title  ');
+
+    const created = await req('/api/history', { method: 'POST', body: form });
+    expect(created.status).toBe(200);
+    expect(await created.json()).toMatchObject({ tags: ['alpha', 'beta'], title: 'Proto Title' });
+
+    const patched = await req(`/api/history/Text/${hash}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: 1, tags: ['gamma'], title: 'Updated Title' }),
+    });
+    expect(patched.status).toBe(200);
+    expect(await patched.json()).toMatchObject({ version: 1, tags: ['gamma'], title: 'Updated Title' });
+
+    const dup = new FormData();
+    dup.append('hash', hash);
+    dup.append('type', 'Text');
+    dup.append('text', text);
+    dup.append('tags', '["a"]');
+    dup.append('tags', '["b"]');
+    expect((await req('/api/history', { method: 'POST', body: dup })).status).toBe(400);
   });
 });
 

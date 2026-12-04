@@ -94,6 +94,22 @@ describe('SignalR 兼容 Hub', () => {
     // 并发跑其他测试文件时可能混入无关广播，故只断言本次 PUT 的 hash。
     expect(await waitFor(() => profile.some((p) => hasHash(p) && p.hash === hash)), 'RemoteProfileChanged').toBe(true);
     expect(await waitFor(() => history.some((h) => hasHash(h) && h.hash === hash)), 'RemoteHistoryChanged').toBe(true);
+
+    const matchedProfile = profile.find((p) => hasHash(p) && p.hash === hash) as Record<string, unknown>;
+    expect(typeof matchedProfile.syncedAt).toBe('string');
+    expect(Number.isNaN(Date.parse(matchedProfile.syncedAt as string))).toBe(false);
+    expect(matchedProfile.syncedAt as string).toMatch(/(?:Z|[+-]\d{2}:\d{2})$/);
+
+    const currentRes = await fetch(`${BASE}/SyncClipboard.json`, { headers: { Authorization: AUTH } });
+    expect(currentRes.status).toBe(200);
+    const currentDto = (await currentRes.json()) as Record<string, unknown>;
+    expect(currentDto.syncedAt).toBe(matchedProfile.syncedAt);
+
+    const matchedHistory = history.find((h) => hasHash(h) && h.hash === hash) as Record<string, unknown>;
+    expect('tags' in matchedHistory).toBe(true);
+    expect(matchedHistory.tags).toBeNull();
+    expect('title' in matchedHistory).toBe(true);
+    expect(matchedHistory.title).toBeNull();
     await connection.stop();
   });
 

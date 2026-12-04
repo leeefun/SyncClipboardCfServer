@@ -1,3 +1,5 @@
+import { cleanupProtectionFromEnv } from '../src/cleanup';
+import { textProfileHash } from '../src/hash';
 // F9（资源放大面）中两类的封顶验证（multipart 分界串 / Group zip 解压）：
 //  1) multipart：>70 字节的分界串（RFC 2046 上限）不进解构、路由 400；查找不再随分界串长度劣化
 //  2) Group zip：总量 / 条目数 / 压缩比 三条上限在**解压过程中**生效——超限立即中止，
@@ -482,5 +484,130 @@ describe('F9 · 解压管线 golden：group hash 与改前逐位一致', () => {
       expect(totalSize, c.name).toBe(c.totalSize);
       expect(await groupHashFromEntries(entries), c.name).toBe(c.hash);
     }
+  });
+});
+
+
+describe('#477 syncedAt on putSyncProfile and GET /SyncClipboard.json', () => {
+  it('sets UTC ISO syncedAt with offset before Meta save and RemoteProfileChanged, overwriting client value', async () => {
+    const events: string[] = [];
+    let savedJson = '';
+    let notifiedProfile: Record<string, unknown> | null = null;
+    const hash = await textProfileHash('sync-time-test');
+
+    const db = {
+      getByTypeAndHash: async () => null,
+      insert: async (e: Record<string, unknown>) => e,
+      updateEntity: async () => {},
+      setCurrentProfileJson: async (json: string) => {
+        events.push('save');
+        savedJson = json;
+      },
+    };
+    const notify: NotifyHandlers = {
+      notifyProfile: (dto) => {
+        events.push('notifyProfile');
+        notifiedProfile = dto;
+      },
+      notifyHistory: () => {
+        events.push('notifyHistory');
+      },
+    };
+
+    const before = Date.now();
+    await putSyncProfile(
+      db as never,
+      {} as R2Storage,
+      {
+        type: ProfileType.Text,
+        hash,
+        text: 'sync-time-test',
+        hasData: false,
+        syncedAt: '2000-01-01T00:00:00-07:00',
+      },
+      notify,
+    );
+    const after = Date.now();
+
+    expect(events).toEqual(['notifyHistory', 'save', 'notifyProfile']);
+    expect(notifiedProfile).not.toBeNull();
+    const saved = JSON.parse(savedJson) as Record<string, unknown>;
+    expect(saved.syncedAt).toBe(notifiedProfile!.syncedAt);
+    expect(typeof saved.syncedAt).toBe('string');
+    expect(saved.syncedAt as string).toMatch(/\+00:00$/);
+    const ts = Date.parse(saved.syncedAt as string);
+    expect(ts).toBeGreaterThanOrEqual(before);
+    expect(ts).toBeLessThanOrEqual(after);
+  });
+
+  it('GET /SyncClipboard.json returns syncedAt when stored and omits it when null or missing', async () => {
+    const app = createWebdavRoutes();
+    const makeEnv = (value: string | null): Bindings =>
+      ({
+        DB: {
+          prepare: () => ({
+            first: async () => (value === null ? null : { Value: value }),
+          }),
+        },
+      }) as unknown as Bindings;
+
+    const storedWithTime = JSON.stringify({
+      type: 'Text',
+      hash: await textProfileHash('hello'),
+      text: 'hello',
+      hasData: false,
+      dataName: null,
+      size: 5,
+      syncedAt: '2026-10-09T05:37:47.000+00:00',
+    });
+    const resStored = await app.fetch(new Request('http://local/SyncClipboard.json'), makeEnv(storedWithTime));
+    expect(resStored.status).toBe(200);
+    expect(await resStored.json()).toMatchObject({ syncedAt: '2026-10-09T05:37:47.000+00:00' });
+
+    const storedWithNull = JSON.stringify({
+      type: 'Text',
+      hash: await textProfileHash('hello'),
+      text: 'hello',
+      hasData: false,
+      dataName: null,
+      size: 5,
+      syncedAt: null,
+    });
+    const resNull = await app.fetch(new Request('http://local/SyncClipboard.json'), makeEnv(storedWithNull));
+    expect(resNull.status).toBe(200);
+    const bodyNull = (await resNull.json()) as Record<string, unknown>;
+    expect('syncedAt' in bodyNull).toBe(false);
+
+    const resMissing = await app.fetch(new Request('http://local/SyncClipboard.json'), makeEnv(null));
+    expect(resMissing.status).toBe(200);
+    const bodyMissing = (await resMissing.json()) as Record<string, unknown>;
+    expect('syncedAt' in bodyMissing).toBe(false);
+  });
+});
+
+describe('#578 / #619 cleanupProtectionFromEnv defaults and overrides', () => {
+  it('defaults to protectTagged=true and protectTitled=true and respects false overrides', () => {
+    expect(cleanupProtectionFromEnv({} as Bindings)).toEqual({
+      protectTagged: true,
+      protectTitled: true,
+    });
+    expect(
+      cleanupProtectionFromEnv({
+        PROTECT_TAGGED_RECORDS: 'false',
+        PROTECT_TITLED_RECORDS: '0',
+      } as unknown as Bindings),
+    ).toEqual({
+      protectTagged: false,
+      protectTitled: false,
+    });
+    expect(
+      cleanupProtectionFromEnv({
+        PROTECT_TAGGED_RECORDS: 'TRUE',
+        PROTECT_TITLED_RECORDS: 'invalid',
+      } as unknown as Bindings),
+    ).toEqual({
+      protectTagged: true,
+      protectTitled: true,
+    });
   });
 });

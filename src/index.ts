@@ -1,9 +1,5 @@
-// Worker 入口：Basic Auth → Hono 路由；SignalR negotiate/WS 升级走独立路径
-//
-// 注意：本模块是 Worker **入口**，Cloudflare 模块格式要求它的每个具名导出都是函数 /
-// ExportedHandler / DO 类。常量一律放别的模块（如 src/requestLimits.ts）并只 import 不 re-export，
-// 否则运行时起不来：`Incorrect type for map entry ...: the provided value is not of type
-// 'function or ExportedHandler'`（wrangler dev 实测）。
+// Worker entry point. Named exports must remain functions, ExportedHandler, or Durable Object classes
+// to satisfy Cloudflare's module format; keep constants in other modules without re-exporting them here.
 import { Hono } from 'hono';
 import { Bindings } from './env';
 import { authFailure, drainRequestBody, tooManyRequests, warnWeakCredentials } from './auth';
@@ -15,30 +11,23 @@ import { notFoundPage } from './ui/notFound';
 import { forwardToHub, negotiateResponse, HUB_PATH } from './hub';
 import { SyncClipboardHub } from './durable/SyncClipboardHub';
 import { runCleanup } from './cleanup';
-import { maxRequestBodyBytes, isLoopbackHost, readBodyCapped } from './requestLimits';
+import { maxRequestBodyBytes, isLoopbackHost } from './requestLimits';
 import { normalizeProtocolPath } from './pathCase';
 import { isUiEnabled, uiDisabledResponse } from './uiEnabled';
 import { handleAppError } from './errors';
+import { serverCapabilitiesToJson } from './serialization';
 
-// 明文跳转/HSTS 只对「浏览器可访问的 host」生效；loopback 一律不跳转、不加 HSTS，
-// 否则本地开发（wrangler dev 走明文）会被强行升级到不存在的 https。判定与限速豁免共用同一套 loopback 判定。
-
-// Host 头 / Origin 的 host 可能带默认端口（https://a.example:443），比较前先归一
 function stripDefaultPort(host: string, proto: string): string {
   const suffix = proto === 'http' ? ':80' : ':443';
   const lower = host.toLowerCase();
   return lower.endsWith(suffix) ? lower.slice(0, -suffix.length) : lower;
 }
 
-// 尾斜杠归一（保留根路径 `/`）。
-// 用途：Hono 的 `strict: false` 让 `/ui/api/login/` 与 `/ui/api/login` 落到同一个 handler，
-// 于是所有"按路径字面量做判定"的中间件都必须先归一，否则会留下一条绕过该判定的等价路径
-// （限速那条就是实例）。
+// Hono strict:false routes trailing slashes to the same handler; normalize before literal path checks.
 function normalizePath(path: string): string {
   return path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
 }
 
-// Host 头 → 主机名（IPv6 字面量保留方括号）
 function hostWithoutPort(host: string): string {
   if (host.startsWith('[')) {
     const end = host.indexOf(']');
@@ -48,16 +37,14 @@ function hostWithoutPort(host: string): string {
   return colon < 0 ? host : host.slice(0, colon);
 }
 
-// `strict: false` = 尾斜杠容忍，对齐 ASP.NET 路由（客户端 AdjustDirectoryUrl 会加 `/`）。
+// Tolerate trailing slashes to match ASP.NET routing (clients append '/' via AdjustDirectoryUrl).
 const app = new Hono<{ Bindings: Bindings }>({ strict: false });
 
-// 明文（x-forwarded-proto: http）且 host 不是 loopback → 301 升级到同路径 https；
-// 经 https（x-forwarded-proto: https 或存在 cf-ray）的响应一律带 HSTS。
+// Upgrade non-loopback HTTP to HTTPS and attach HSTS on HTTPS responses.
 app.use('*', async (c, next) => {
   const url = new URL(c.req.url);
   const proto = (c.req.header('x-forwarded-proto') ?? '').toLowerCase();
   if (proto === 'http' && !isLoopbackHost(hostWithoutPort(url.host).toLowerCase())) {
-    // 先排空请求体：带 body 的请求若在未读体时返回响应，会让本 isolate 的后续请求 503
     await drainRequestBody(c.req.raw);
     url.protocol = 'https:';
     return Response.redirect(url.toString(), 301);
@@ -68,11 +55,7 @@ app.use('*', async (c, next) => {
   }
 });
 
-// 这几条端点把整包读进内存，先按 content-length 预检，超限直接 413（不解析、不缓冲）。
-// /ui/api/login 也在列：下方中间件要读它的 body 取用户名，超大体量必须先拦。
-// `PUT /file/{name}`（暂存）**本身是流式的、不吃内存**，但它必须一起限：暂存进去的对象随后会被
-// 落库那步整包读回内存（见 src/profile.ts 的 PayloadTooLargeError），把上限统一在入口，
-// "任何单个传输对象都 ≤ 上限"才是可解释的不变式（真实护栏仍是落库时按对象实际大小的判定）。
+// Reject oversized bodies early via Content-Length; streaming routes also enforce actual size downstream.
 app.use('*', async (c, next) => {
   const path = normalizePath(c.req.path);
   const limited =
@@ -81,19 +64,14 @@ app.use('*', async (c, next) => {
     (c.req.method === 'PATCH' && path.startsWith('/api/history/'));
   if (!limited) return next();
   const declared = Number(c.req.header('content-length') ?? '0');
-  // 上限可由仓库变量 MAX_REQUEST_BODY_BYTES 覆盖（越界/非法值回落默认，见 src/requestLimits.ts）
   if (Number.isFinite(declared) && declared > maxRequestBodyBytes(c.env)) {
-    // 仍然排空：否则本 isolate 的后续请求会以 503 结束（见 src/auth.ts 的同名说明）。
-    // 这里是流式丢弃，不会把体读进内存。
     await drainRequestBody(c.req.raw);
     return new Response('Payload Too Large', { status: 413 });
   }
   await next();
 });
 
-// /ui/api/* 的状态变更方法做来源判定（纵深防御；SameSite=Strict 是第一道）。
-// 带 Origin 且 host 与请求 host 不同 → 403；Sec-Fetch-Site: cross-site → 403；
-// 无 Origin 的 CLI/测试客户端放行（浏览器对跨站写请求一律会带 Origin，故该放行面不构成绕过）。
+// Defense-in-depth CSRF origin check and auth rate limiting for /ui/api/*.
 app.use('/ui/api/*', async (c, next) => {
   const method = c.req.method;
   if (method === 'POST' || method === 'PATCH' || method === 'PUT' || method === 'DELETE') {
@@ -106,11 +84,11 @@ app.use('/ui/api/*', async (c, next) => {
         const parsed = new URL(origin);
         const originProto = parsed.protocol.replace(':', '');
         allowed =
-          parsed.host === requestHost ||
+          parsed.host.toLowerCase() === requestHost.toLowerCase() ||
           (stripDefaultPort(parsed.host, originProto) === stripDefaultPort(requestHost, requestProto) &&
-            hostWithoutPort(parsed.host) === hostWithoutPort(requestHost));
+            hostWithoutPort(parsed.host).toLowerCase() === hostWithoutPort(requestHost).toLowerCase());
       } catch {
-        allowed = false; // Origin: null / 畸形值：按外源处理
+        allowed = false;
       }
       if (!allowed) {
         await drainRequestBody(c.req.raw);
@@ -123,9 +101,6 @@ app.use('/ui/api/*', async (c, next) => {
     }
   }
 
-  // /ui/api/login 的凭据在 body 里（走不到 authFailure），这里补齐限速（**只按 IP 维度**）。
-  // 路径按尾斜杠归一：Hono 的 strict:false 让 `/ui/api/login/` 也落到同一个 handler，
-  // 不归一就会留下一条绕过限速的等价路径。
   const isLogin = method === 'POST' && normalizePath(c.req.path) === '/ui/api/login';
   if (!isLogin && c.req.header('authorization') === undefined) return next();
   const verdict = checkAuthRateLimit(c.env, c.req.raw, c.executionCtx);
@@ -137,125 +112,85 @@ app.use('/ui/api/*', async (c, next) => {
   if (c.res.status === 401) {
     noteAuthFailure(c.env, c.req.raw, c.executionCtx);
   } else if (isLogin && c.res.ok) {
-    // 只在**登录成功**时清零计数：若对任意 200 都清零，攻击者给公开端点（/ui/api/session、
-    // /ui/api/logout）随手挂一个假 `Authorization` 头即可把 IP 维度的失败计数清零，
-    // 限速的防爆破就白做了（实测：session 不看 Basic 头、恒回 200）。
+    // Only clear failure counters on actual login success; unauthenticated 200 endpoints must not reset rate limits.
     noteAuthSuccess(c.env, c.req.raw, c.executionCtx);
   }
 });
 
-// 全局 Basic Auth（所有端点，含 /api/version、/api/time —— 上游 [Authorize] 类级）
+// Global Basic Auth for protocol routes; /ui/api/* uses its own session/Basic guard, and browser GET / redirects to /ui/.
 app.use('*', async (c, next) => {
-  // 界面（`/ui/*`）是本站页面自己的面，鉴权由 src/ui/guard.ts 负责
-  // （会话 Cookie 或 Basic）。`/ui/` 下的**静态资源**都已在外层 fetch 处理掉（开关开着时转
-  // `ASSETS.fetch()` 直接返回、关着时 404），根本走不到这个中间件 —— 因此这条 `startsWith('/ui/')`
-  // 跳过真正覆盖的就是 `/ui/api/*`（它的守卫在 src/ui/routes.ts 里逐条注册）。
-  // 若走这里的 Basic-only 中间件，浏览器拿 Cookie 打进来的每个请求都会被 401。
-  //
-  // 根路径的**浏览器导航**同样放行：否则打开站点会被弹原生凭据框，
-  // 而 Web UI 存在的意义就是替代那个弹窗。判定收得很紧——必须是 GET + Accept 含 text/html，
-  // 故 PROPFIND /（客户端探活/目录列举）与任何脚本调用仍然走 Basic Auth，协议行为不变。
   const isBrowserRootNavigation =
+    isUiEnabled(c.env) &&
     c.req.method === 'GET' &&
     c.req.path === '/' &&
     (c.req.header('accept') ?? '').includes('text/html');
   if (c.req.path.startsWith('/ui/') || isBrowserRootNavigation) return next();
   const denied = authFailure(c.env, c.req.raw, c.executionCtx);
   if (denied) {
-    // 先排空请求体：否则带 body 的请求（如 POST /api/history）在鉴权失败时会触发
-    // 运行时错误「Can't read from request stream after response has been sent.」并以 503 结束
     await drainRequestBody(c.req.raw);
     return denied;
   }
   await next();
 });
 
-// 未捕获的错误：D1 免费额度用完 ⇒ 带说明与 Retry-After 的 503（见 src/errors.ts）；其它保持 500
 app.onError((err, c) => handleAppError(err, c));
 
 app.route('/', createWebdavRoutes());
 app.route('/', createHistoryRoutes());
 app.route('/', createUiRoutes());
 
-// 基础端点
-// GET api/version：上游 `Ok(SyncClipboardProperty.AppVersion)`，AppVersion 是 **string** →
-// 走 StringOutputFormatter → text/plain 裸串（无引号）。客户端用 ReadAsStringAsync + AppVersion.TryParse，
-// 故这里保持 text 而非 json（否则 TryParse 会拿到带引号的串）。
+// Upstream returns raw string (text/plain) for /api/version and JSON-quoted ISO DateTimeOffset for /api/time.
 app.get('/api/version', (c) => {
   const res = c.text(c.env.VERSION);
-  // 弱凭据的机器可读信号（同时打一次 console.warn）。默认不阻断服务，见 src/auth.ts。
   if (warnWeakCredentials(c.env)) res.headers.set('x-credential-warning', 'weak');
   return res;
 });
-// GET api/time：上游返回的是 **DateTimeOffset**（不是 string）→ 走 JSON 格式化器 →
-// `application/json` 的带引号 ISO 串。官方客户端用 ReadFromJsonAsync<DateTimeOffset> 读取，
-// text/plain 的裸时间戳会因「媒体类型不支持 + 不是合法 JSON」直接抛异常（真实互通断裂）。
 app.get('/api/time', (c) => c.json(new Date().toISOString()));
+app.get('/api/capabilities', () =>
+  new Response(
+    serverCapabilitiesToJson({ historySync: true, historyTags: true, historyTitle: true }),
+    { headers: { 'content-type': 'application/json; charset=utf-8' } },
+  ),
+);
 
 export default {
   async fetch(request: Request, env: Bindings, ctx: ExecutionContext): Promise<Response> {
-    // 路径**字面段**归一放在最前面：上游（ASP.NET Core）路由对字面段不区分大小写
-    // （`/API/version`、`/SyncClipboard.JSON`、`/api/history/Statistics`、`/SYNCCLIPBOARDHUB/negotiate`
-    // 都命中），Hono 与下面的 `url.pathname === HUB_PATH` 都是精确比较 ⇒ 必须先归一。
-    // 只动字面段，`/file/{fileName}` 与 `/api/history/{profileId}` 的取值原样保留（见 src/pathCase.ts）。
+    // Normalize case of literal protocol path segments to match case-insensitive ASP.NET Core routing.
     const normalizedPath = normalizeProtocolPath(new URL(request.url).pathname);
     if (normalizedPath !== null) {
       const rewritten = new URL(request.url);
-      rewritten.pathname = normalizedPath; // 赋值 pathname 保留 query
+      rewritten.pathname = normalizedPath;
       request = new Request(rewritten, request);
     }
     const url = new URL(request.url);
-
-    // Web 界面开关（GitHub 变量 UI_ENABLED，默认开；判定见 src/uiEnabled.ts）。
-    // 界面只有一个挂载点：`/ui/`（`public/ui/`，单页应用）。关掉开关时它整体 404，
-    // 否则"关掉界面"会留下一个仍可访问的界面，那正是这个开关要消除的东西。
-    //
-    // `/ui/api/*` 与界面资源**同前缀但不同族**：它是服务端接口（`src/ui/routes.ts` 的路由），
-    // 必须原样交给下面的 Hono，绝不能被当成界面资源去问静态资源，也不能在关闭态被换成 404 页
-    // （关闭态它返回与 routes.ts 兜底同形的 JSON，见 src/uiEnabled.ts）。
     const path = url.pathname;
-    // ⚠️ 裸 `/ui/api` 也算接口面：它与 `/ui/api/` 是同一个命名空间的两种写法，
-    // 而 Hono 侧的守卫中间件与 `app.all('/ui/api/*')` **都**匹配裸形态 ⇒ 交给 Hono 才是
-    // 「API 命名空间返回 JSON」那条路；否则它会落进界面资源分支、回一张 HTML 404 页。
     const isUiApi = path.startsWith('/ui/api/') || path === '/ui/api';
-    // ⚠️ 这份前缀不是唯一事实源：`wrangler.toml` 的 run_worker_first 与 `public/_headers` 是另外两处副本，
-    // 由 `test/ui-guard.test.ts` 钉在一起 —— 改挂载点时三处必须一起改。
     const isUiAsset = path === '/ui' || path.startsWith('/ui/');
 
     if (isUiAsset && !isUiApi) {
-      // ⚠️ 这条分支只在请求**到达 Worker** 时才跑：`wrangler.toml` 的 run_worker_first 必须
-      // 覆盖全部四个前缀（含各自的 `/*`），否则边缘命中静态资源就直接返回、开关静默失效
-      // （守卫见 test/ui-guard.test.ts）。
-      if (!isUiEnabled(env)) return uiDisabledResponse(false);
-      // 先把请求转给静态资源；**未命中资源（404）时回落**到那张设计过的 404 页
-      // （`/ui/不存在的路径` 拿到的是那张页，而不是平台默认的纯文本 404）。
+      if (!isUiEnabled(env)) {
+        await drainRequestBody(request);
+        return uiDisabledResponse(false);
+      }
       const asset = await env.ASSETS.fetch(request);
       if (asset.status !== 404) return asset;
       return notFoundPage();
     }
 
     if (isUiApi && !isUiEnabled(env)) {
+      await drainRequestBody(request);
       return uiDisabledResponse(true);
     }
 
-    // `url.pathname` 是**精确**比较，而 Hono 的 `strict: false` 只对它自己的路由生效 ⇒ 这两条
-    // 分派必须先做同一个尾斜杠归一，否则 `/SyncClipboardHub/negotiate/`、`/SyncClipboardHub/`
-    // 会掉进 Hono 兜底 404（实测；ASP.NET 路由忽略尾斜杠，故那是偏差）。归一函数复用
-    // `normalizePath`（与限速中间件同一份实现，避免"某处记得归一、某处忘了"）。
     const hubPath = normalizePath(url.pathname);
 
-    // SignalR negotiate（需 Basic Auth；上游 hub [Authorize]）
     if (hubPath === `${HUB_PATH}/negotiate`) {
-      // ⚠️ **鉴权必须排在方法判定之前**：上游是 hub 类级 `[Authorize]`，无凭据请求**一律 401 +
-      // `WWW-Authenticate`**（与方法无关）。先判方法会让无凭据的非 POST 变成 405（丢掉
-      // WWW-Authenticate、且绕过认证失败限速）；顺序反过来后，两侧对「无凭据 × 任意方法」都是 401。
+      // Authenticate before checking method so unauthenticated non-POST still returns 401 with WWW-Authenticate.
       const denied = authFailure(env, request, ctx);
       if (denied) {
         await drainRequestBody(request);
         return denied;
       }
-      // 已认证的非 POST 请求返回 405，且不签发或登记 connection token
-      // （上游 `HttpConnectionDispatcher` 只把 negotiate 挂在 POST 上）。
       if (request.method !== 'POST') {
         await drainRequestBody(request);
         return new Response('Method Not Allowed', { status: 405 });
@@ -263,22 +198,12 @@ export default {
       try {
         return await negotiateResponse(env, request);
       } catch {
-        // token 登记失败时不能让客户端拿到一个注定通过不了升级校验的 token
         return new Response('Hub unavailable', { status: 503 });
       }
     }
 
-    // Hub 连接：全部转发 DO。鉴权在 DO 内完成——校验 negotiate 登记的 connectionToken，
-    // 或接受直接携带有效 Basic 凭据的请求（上游 hub 类级 [Authorize] 的等价物）。
-    // 覆盖三种传输：WS 升级、SSE 的 GET、长轮询的 GET/POST/DELETE。
     if (hubPath === HUB_PATH) {
-      // hub 的请求**不进 Hono** ⇒ 协议面那条体量中间件管不到它，第一层（content-length 预检）
-      // 必须在这里做；第二层（读取层上限，覆盖 chunked）在 DO 的 `handleClientMessage` 里
-      // （`readBodyTextCapped`）。两层缺一不可：只做一层会让 chunked 大体量绕过护栏。
-      // ⚠️ **不按方法分支**：只判 POST 会让非 POST 的带体请求（GET/DELETE 的 CL/chunked 大体量）
-      // 绕过这一层。上游对任何方法都不设应用层上限（Kestrel `MaxRequestBodySize=int.MaxValue`），
-      // 但"预检"这条护栏对本实现是**统一策略**：任何方法超限都早退 413
-      // （DO 侧对非 POST 走 `drainRequestBody` 流式排空，本就不读进内存）。
+      // Hub traffic bypasses Hono; enforce Content-Length pre-check here and capped body reads inside the DO.
       const declared = Number(request.headers.get('content-length') ?? '0');
       if (Number.isFinite(declared) && declared > maxRequestBodyBytes(env)) {
         await drainRequestBody(request);
@@ -290,15 +215,12 @@ export default {
     return app.fetch(request, env, ctx);
   },
 
-  // Cron Trigger：历史保留/清理（对齐上游 HistoryCleaner）
   async scheduled(_event: ScheduledController, env: Bindings, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       runCleanup(env)
         .then((r) => {
           console.log(`[cleanup] expired=${r.expired} trimmed=${r.trimmed} hardDeleted=${r.hardDeleted} orphans=${r.orphans} batches=${r.batches}`);
         })
-        // 兜底 catch —— 清理失败必须留下可观测信号，而不是只留一行 Uncaught Error
-        // （runCleanup 自身也把失败写进 Meta cleanup:lastError，两处互补：日志给运维、Meta 给 UI）
         .catch((err: unknown) => {
           console.error('[cleanup] fatal', err);
         }),

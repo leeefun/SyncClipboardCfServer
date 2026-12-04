@@ -125,9 +125,11 @@ describe('部署链：D1 列迁移（tools/migrate-d1.mjs）', () => {
           `  migrate: ${migratedDef}\n  schema : ${schemaDef}`,
       ).toBe(schemaDef);
 
-      expect(migratedDef, `${table}.${column}：ADD COLUMN 出现 NOT NULL 却没有 DEFAULT ⇒ SQLite 会拒绝`).toMatch(
-        /NOT NULL DEFAULT/,
-      );
+      if (/NOT NULL/i.test(migratedDef)) {
+        expect(migratedDef, `${table}.${column}：ADD COLUMN 出现 NOT NULL 却没有 DEFAULT ⇒ SQLite 会拒绝`).toMatch(
+          /NOT NULL DEFAULT/,
+        );
+      }
     }
 
     const LEGACY_COLUMNS_WITHOUT_MIGRATION = new Set([

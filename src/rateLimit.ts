@@ -1,47 +1,12 @@
-// 认证失败限速：isolate 快路径 + Durable Object 权威计数。
-//
-// 两个信号：
-//   · `ip:<cf-connecting-ip>` —— **可以硬封锁**：一个来源连续猜任何用户名都会先撞到它。
-//   · 全局失败计数           —— **只告警**（每个失败**请求**计一次），不参与封锁。
-// 刻意**不做用户名维度**：它没有消费端，且攻击者知道真实用户名后换 IP 猜同一账户，
-// 本就无法安全地按用户名封锁（会把合法用户从所有 IP 锁死）—— 这一情形交给全局 burst 告警。
-//
-// 存储层设计（**不用 D1**）：
-//   - 权威计数在 Durable Object（env.HUB 单实例，`hubStub`），单线程长驻、天然串行化、跨 isolate 一致。
-//     端点见 src/durable/SyncClipboardHub.ts 的 AUTH_RATE_LIMIT_PATH。
-//   - 请求快路径只读 isolate 内存 Map（O(1)、零 I/O）。正常同步路径——官方客户端每请求都带**正确** Basic——
-//     既不计数也不产生额外往返；命中封锁直接 429，且不进入凭据比较（不泄露时序，也不能被绕过）。
-//   - 只有失败才访问 DO（成功路径仅在本地确有失败记录时才异步清一次），一律经 ctx.waitUntil 投递。
-//     否决 D1 方案的原因：失败路径每请求一次 D1 写 = 攻击者用错口令直接烧掉 D1 写入额度。
-//   - 未配置凭据的场景不会走到这里：authFailure 先返回 500（fail-closed）。
-//
-// 已知局限（取舍，非缺陷）：
-//   - 跨 isolate 的权威封锁通过「热状态下每 ≥ SNAPSHOT_INTERVAL_MS 拉一次 DO 快照」传播，
-//     拉取本身异步，故某个 isolate 对某个 key 的封锁最多滞后**一个请求**生效。
-//     同一客户端 IP 稳定落在同一 colo，攻击者的失败必然把该 isolate 变热，故第 11 次**请求**起立即被拦。
-//   - DO 状态在重启/驱逐后可能丢失（低频落盘、尽力而为）：丢失等价于计数器归零，最坏情况是多给 10 次失败。
-
 import { Bindings } from './env';
 import { isLoopbackRequest } from './requestLimits';
 import { hubStub } from './hub';
 
-// 限速窗口：15 分钟（失败计数在此窗口内累计，窗口过期即重置）
 export const AUTH_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
-// 窗口内允许的失败次数：第 11 次请求命中封锁（阈值本身不封锁，留一次「最后一次机会」的语义）
 export const AUTH_RATE_LIMIT_MAX_FAILURES = 10;
-// 封锁时长：从触发封锁的那次失败起算
 export const AUTH_RATE_LIMIT_BLOCK_MS = 15 * 60 * 1000;
-// 全局失败告警阈值（只 console.warn，不封锁）
 export const AUTH_RATE_LIMIT_BURST_WARN = 50;
 
-// ===== 可被 GitHub 仓库变量覆盖 =====
-//
-// **四个参数都不建议改**（README「部署开关」里也这么写）。它们是"削峰 + 防爆破"的纵深防御，
-// 不是访问控制边界（真正的门是 Basic 凭据）。把它们调松会缩短暴力破解的代价，调紧则可能
-// 在客户端多设备/脚本反复试错时误伤。保留可调只是为了"被扫描时临时收紧"这一个场景。
-//
-// 校验范围与 CI 侧（deploy.yml 的 Resolve 步骤）**同一套**：运行期越界 → **回落默认值**并打一次日志
-// （不 fail-closed：配置失误不该升级成全站不可用），CI 侧越界 → 直接让部署失败（改配置的人立刻知道）。
 export interface AuthRateLimitConfig {
   windowMs: number;
   maxFailures: number;
@@ -63,7 +28,7 @@ export const AUTH_RATE_LIMIT_RANGES: Record<keyof AuthRateLimitConfig, { min: nu
   burstWarn: { min: 10, max: 10_000 },
 };
 
-/** 从 Worker 环境解析限速配置：**逐字段**校验，非法字段单独回落默认值（一个好字段不会因别的字段写错被丢）。 */
+// Validates each override independently so one invalid field falls back without discarding others.
 export function authRateLimitConfig(env: {
   AUTH_RATE_LIMIT_WINDOW_MS?: string;
   AUTH_RATE_LIMIT_MAX_FAILURES?: string;
@@ -94,23 +59,17 @@ function warnRateLimitOverrideOnce(got: string, range: string): void {
   console.warn(`[security] 限速参数取值无效，已回落默认值：${got}（允许范围 ${range}）`);
 }
 
-// DO 侧内部端点（仅 Worker → DO 调用，不经外部路由暴露）
+// Internal Durable Object path and storage key for cross-isolate auth failure tracking.
 export const AUTH_RATE_LIMIT_PATH = '/auth-rate-limit';
-// DO 侧落盘的 storage key（形态 `{persistedAt, limits}`；落盘时机见 SyncClipboardHub.persistAuthLimits：
-// 封锁开始/延长与计数清零**立即**落，纯计数按「每 AUTH_RATE_LIMIT_PERSIST_EVERY_FAILURES 次失败
-// 或距上次落盘 ≥15 s」节流落 —— hibernate 会清空 DO 内存态，故落盘是封锁语义的一部分）
 export const AUTH_RATE_LIMIT_STORAGE_KEY = 'authRateLimits';
 export const AUTH_RATE_LIMIT_PERSIST_EVERY_FAILURES = 20;
-// 热状态下拉取 DO 权威快照的最小间隔（避免被攻击流量放大成 DO 打点）
 const SNAPSHOT_INTERVAL_MS = 5_000;
-// 计数表容量上限：条目数超过它先清理过期项、再按最早窗口淘汰（防止随机 key 撑爆内存）
 const MAX_TRACKED_KEYS = 4096;
 const PRUNE_THRESHOLD = 256;
 
 export interface AuthLimitState {
   windowStart: number;
   count: number;
-  /** 0 = 未封锁；否则为封锁截止时间（epoch 毫秒） */
   blockedUntil: number;
 }
 
@@ -118,16 +77,10 @@ export interface AuthRateLimitVerdict {
   retryAfterSeconds: number;
 }
 
-/** 只取 waitUntil：Hono 的 ExecutionContext 与 DurableObjectState 都满足 */
 export interface WaitUntil {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-// ===== 纯状态机（isolate 侧与 DO 侧共用同一套语义）=====
-
-// 记一次失败：窗口内累加、窗口过期重置；达到阈值则开始封锁。
-// 注意封锁只看 blockedUntil，与 count 是否被窗口重置无关（已封锁的 key 不会再走到这里：
-// 预检会先 429，凭据比较不会发生，因此不存在「被封锁的 key 又被记一次失败」）。
 export function applyAuthFailure(
   state: AuthLimitState | undefined,
   now: number,
@@ -148,7 +101,6 @@ export function authLimitRetryAfterSeconds(state: AuthLimitState, now: number): 
   return Math.max(1, Math.ceil((state.blockedUntil - now) / 1000));
 }
 
-// 清理过期项 + 容量封顶（isolate 侧与 DO 侧共用）。仅在条目数超过阈值时做全表扫描，避免每请求 O(n)。
 export function pruneAuthLimits(
   limits: Map<string, AuthLimitState>,
   now: number,
@@ -167,11 +119,8 @@ export function pruneAuthLimits(
   }
 }
 
-// ===== isolate 侧缓存 =====
-
 interface IsolateLimitCache {
   limits: Map<string, AuthLimitState>;
-  /** 本 isolate 最近一次记录失败的时间（>0 即处于「热」状态：按间隔拉取 DO 快照） */
   lastFailureAt: number;
   lastSnapshotAt: number;
   lastBurstWarnAt: number;
@@ -184,27 +133,18 @@ const cache: IsolateLimitCache = {
   lastBurstWarnAt: 0,
 };
 
-// 限速维度键。把已存在的 cf-connecting-ip 转成内部 key（生产上该头恒由 Cloudflare 覆写、
-// 客户端不可伪造）。**缺头时不归入任何桶**：`authLimitKeys` 直接返回空 ⇒ 不做不可归因的硬封锁
-// （否则所有缺头客户端会共用一个 `ip:unknown` 桶，10 次错凭据就能把它们一起锁 15 分钟）。
-// 导出：DO 侧的连接鉴权失败路径（WS/SSE/长轮询不走 Worker 的 authFailure）必须用同一套 key。
 export function authLimitIpKey(request: Request): string {
   const ip = request.headers.get('cf-connecting-ip');
   return `ip:${ip !== null && ip !== '' ? ip : 'unknown'}`;
 }
 
-// 本次请求的维度键：只有 IP。**刻意不做用户名维度** —— 它没有消费端（不封锁、无单列告警），
-// 只会多出 Map/持久化/prune 的状态；而已知真实用户名后换 IP 猜同一账户本就无法安全地按用户名封锁，
-// 这一情形由**全局 burst 告警**观察。
+// Rate-limit only attributed non-loopback requests so missing cf-connecting-ip headers never share a bucket.
 export function authLimitKeys(request: Request): string[] {
-  // 本地开发/测试（loopback）不参与限速：生产流量不可能来自 loopback。
   if (isLoopbackRequest(request)) return [];
-  // 归因制：缺 cf-connecting-ip ⇒ 空数组（不封锁），理由见 authLimitIpKey 的注释。
   return request.headers.get('cf-connecting-ip') ? [authLimitIpKey(request)] : [];
 }
 
-// 预检：命中封锁返回裁决（调用方据此返回 429 + Retry-After），否则 null。
-// **同步**：只读 isolate 内存；DO 快照经 ctx.waitUntil 异步补充，不阻塞本次响应。
+// Synchronous isolate-cache check; refreshes the DO snapshot asynchronously only while hot.
 export function checkAuthRateLimit(
   env: Bindings,
   request: Request,
@@ -218,7 +158,6 @@ export function checkAuthRateLimit(
       return { retryAfterSeconds: authLimitRetryAfterSeconds(state!, now) };
     }
   }
-  // 热状态（本 isolate 在窗口内见过失败）才拉 DO 快照：正常客户端完全不产生这次往返。
   const hot =
     cache.lastFailureAt > 0 && now - cache.lastFailureAt < authRateLimitConfig(env).windowMs;
   if (ctx && hot && now - cache.lastSnapshotAt >= SNAPSHOT_INTERVAL_MS) {
@@ -228,7 +167,6 @@ export function checkAuthRateLimit(
   return null;
 }
 
-// 记一次认证失败：本地立即计数（本 isolate 从第 11 次**请求**起即刻被拦），并异步上报 DO 汇总。
 export function noteAuthFailure(env: Bindings, request: Request, ctx?: WaitUntil): void {
   const now = Date.now();
   const keys = authLimitKeys(request);
@@ -241,19 +179,14 @@ export function noteAuthFailure(env: Bindings, request: Request, ctx?: WaitUntil
   if (ctx) ctx.waitUntil(syncWithHub(env, 'report', keys, now));
 }
 
-// 认证成功：清除该 key 的失败计数（本地立即清；仅当本地确有记录时才通知 DO，正常同步路径零 I/O）。
+// Only notifies the DO when a local failure entry existed, keeping normal authenticated traffic zero-I/O.
 export function noteAuthSuccess(env: Bindings, request: Request, ctx?: WaitUntil): void {
-  // 写成显式循环而不是 `authLimitKeys(...).filter((key) => cache.limits.delete(key))`：
-  // 后者的「删除」是副作用却藏在 `filter` 里，读起来像在筛选。这里先逐个删，
-  // 只有真的删掉了东西才去通知 DO（正常同步路径零 I/O）。
   const cleared: string[] = [];
   for (const key of authLimitKeys(request)) {
     if (cache.limits.delete(key)) cleared.push(key);
   }
   if (cleared.length > 0 && ctx) ctx.waitUntil(callHub(env, 'clear', cleared));
 }
-
-// ===== DO 交互（失败路径与快照，均不阻塞响应）=====
 
 interface AuthLimitHubResult {
   blocks: Record<string, number>;
@@ -277,7 +210,7 @@ function readBurst(value: unknown): number {
   return typeof burst === 'number' && Number.isFinite(burst) ? burst : 0;
 }
 
-// DO 不可达时静默降级：本地计数仍然生效（限速是纵深防御，不能因为存储故障把正常请求打成 5xx）。
+// Degrades silently to isolate-local tracking if the DO is unreachable.
 async function callHub(
   env: Bindings,
   op: 'report' | 'snapshot' | 'clear',
@@ -297,7 +230,6 @@ async function callHub(
   }
 }
 
-// 把 DO 的权威封锁合并进本地缓存（只升不降：本地已知的封锁时限不会被 DO 的短时限拉回）。
 function mergeBlocks(
   blocks: Record<string, number>,
   now: number,
@@ -308,7 +240,6 @@ function mergeBlocks(
     const prev = cache.limits.get(key);
     cache.limits.set(key, {
       windowStart: prev?.windowStart ?? now,
-      // 本地没有计数时按"已在阈值"记账：这条记录本就来自 DO 的封锁判定
       count: prev?.count ?? config.maxFailures,
       blockedUntil: Math.max(prev?.blockedUntil ?? 0, blockedUntil),
     });
@@ -316,7 +247,6 @@ function mergeBlocks(
   pruneAuthLimits(cache.limits, now, config);
 }
 
-// 全局失败量达到告警阈值时打一条显著日志（**不封锁**：阈值封锁会让攻击者能锁死合法用户）
 function warnOnBurst(burst: number, now: number, config: AuthRateLimitConfig): void {
   if (burst < config.burstWarn) return;
   if (now - cache.lastBurstWarnAt < config.windowMs) return;

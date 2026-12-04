@@ -176,13 +176,12 @@ describe('G6 · SearchText 上限（按字节）', () => {
     expect(parseUiHistoryQuery(new URLSearchParams({ search: 'x'.repeat(48) })).search).toBe('x'.repeat(48));
   });
 
-  it('协议入口 POST /api/history/query：49 字节 → 400（修复前会走到 D1 并 500）', async () => {
-    // 校验发生在接触 env.DB 之前，故用空 env 即可驱动（若走到 DB 会抛错 → 那就不是 400）
+  it('协议入口 POST /api/history/query：49 字节不再受 D1 LIKE 50B 限制（D002 改用 instr(lower(...))）', async () => {
     const app = createHistoryRoutes();
     const fd = new FormData();
     fd.set('SearchText', 'x'.repeat(49));
     const res = await app.request('/api/history/query', { method: 'POST', body: fd }, {} as never);
-    expect(res.status, '超长 SearchText 必须在入口被拒为 400').toBe(400);
+    expect(res.status, '已切至 instr(lower(...))，49 字节 SearchText 不应在入口被 400 拒绝').not.toBe(400);
   });
 });
 

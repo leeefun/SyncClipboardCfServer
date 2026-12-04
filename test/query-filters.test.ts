@@ -72,6 +72,7 @@ async function createRecord(
   suffix: string,
   times: { createTime: string; lastAccessed: string; lastModified: string },
   starred = false,
+  extra: Record<string, string> = {},
 ) {
   const text = `${MARK}-${suffix}`;
   const b = `bnd${RUN}${suffix}`;
@@ -85,6 +86,7 @@ async function createRecord(
     starred: starred ? 'true' : 'false',
     pinned: 'false',
     ...times,
+    ...extra,
   };
   let body = '';
   for (const [k, v] of Object.entries(fields)) {
@@ -141,7 +143,10 @@ beforeAll(async () => {
   // alpha: 最早创建、最久未访问、最久未修改
   await createRecord('alpha', { createTime: T0, lastAccessed: T0, lastModified: M0 });
   // beta: 中间创建、**最近访问**、中间修改、已星标
-  await createRecord('beta', { createTime: T1, lastAccessed: T2, lastModified: M1 }, true);
+  await createRecord('beta', { createTime: T1, lastAccessed: T2, lastModified: M1 }, true, {
+    tags: JSON.stringify([`tag-${RUN}`]),
+    title: `Title-${RUN}-Beta`,
+  });
   // gamma: 最近创建、中间访问、**最近修改**
   await createRecord('gamma', { createTime: T2, lastAccessed: T1, lastModified: M2 });
 });
@@ -222,6 +227,26 @@ describe('query 过滤与排序（客户端历史 UI / 增量同步依赖）', (
     expect(mine(await query({ Starred: 'true', ModifiedAfter: M0 }))).toEqual(['beta']);
     // 搜索文本 + 星标：gamma 未星标 → 空
     expect(mine(await query({ SearchText: `${MARK}-gamma`, Starred: 'true' }))).toEqual([]);
+  });
+
+  it('Tags / OnlyUntagged / SearchTitles 过滤与非法组合 400', { timeout: 60_000 }, async () => {
+    expect(mine(await query({ Tags: JSON.stringify([`tag-${RUN}`]) }))).toEqual(['beta']);
+    expect(mine(await query({ OnlyUntagged: 'true' })).sort()).toEqual(['alpha', 'gamma']);
+    expect(mine(await query({ SearchText: `title-${RUN}-beta` }))).toEqual([]);
+    expect(mine(await query({ SearchText: `title-${RUN}-beta`, SearchTitles: 'true' }))).toEqual(['beta']);
+
+    const b = `bnd${RUN}tagerr`;
+    const body =
+      `--${b}\r\nContent-Disposition: form-data; name=Page\r\n\r\n1\r\n` +
+      `--${b}\r\nContent-Disposition: form-data; name=Tags\r\n\r\n["a"]\r\n` +
+      `--${b}\r\nContent-Disposition: form-data; name=OnlyUntagged\r\n\r\ntrue\r\n` +
+      `--${b}--\r\n`;
+    const bad = await req('/api/history/query', {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${b}` },
+      body,
+    });
+    expect(bad.status).toBe(400);
   });
 });
 

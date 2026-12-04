@@ -1,12 +1,7 @@
-// WebDAV PROPFIND 多状态响应（RFC 4918 §9.1）
-//
-// 上游 ASP.NET 对 PROPFIND 只 `return Ok()`（空体）。官方客户端的 WebDAV 适配器在
-// `PreciseDelete=true` 时会调用 `WebDavBase.GetFolderSubList` → `XmlDocument.LoadXml(响应体)`，
-// 空体将抛 XmlException 并让上传流程失败；真正的 WebDAV 服务器（Nextcloud 等）会返回 multistatus。
-// 这里实现合法 multistatus，使 WebDAV 模式下的清理路径可用（官方服务器类型不受影响）。
+// WebDAV PROPFIND multistatus XML (RFC 4918 §9.1).
+// Official WebDAV clients parse the XML body on PreciseDelete=true, so an empty 200 fails.
 
 export interface DavEntry {
-  // 相对站点根的绝对路径（如 `/file/report.pdf`），内部按段 URL 编码
   path: string;
   isCollection: boolean;
   size?: number;
@@ -25,7 +20,7 @@ function escapeXml(value: string): string {
   return value.replace(/[&<>"']/g, (ch) => XML_ESCAPE[ch]!);
 }
 
-// 逐段编码：保留 `/`，其余按 URL 规则编码（客户端会做 HttpUtility.UrlDecode 还原）
+// Segment-wise URL encoding: preserve '/' separators for client UrlDecode.
 export function encodeHrefPath(path: string): string {
   return path
     .split('/')
@@ -41,7 +36,7 @@ function responseXml(entry: DavEntry): string {
   if (entry.isCollection) {
     parts.push('<D:resourcetype><D:collection/></D:resourcetype>');
   } else {
-    // 非集合必须出现 resourcetype（可为空元素），客户端据此判断 IsFolder
+    // Non-collections must emit empty <D:resourcetype/> so clients distinguish files from folders.
     parts.push('<D:resourcetype/>');
     if (entry.size !== undefined) {
       parts.push(`<D:getcontentlength>${entry.size}</D:getcontentlength>`);

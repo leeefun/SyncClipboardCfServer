@@ -1,12 +1,4 @@
-// 界面命名空间（`/ui`）下未匹配路径的 404 页。
-//
-// 只对界面前缀生效：协议路径（`/api/*`、`/SyncClipboard.json`、`/file/*`）的 404 语义是
-// 客户端依赖的契约（例如 `GET /api/history/{id}/data` 缺数据必须 404），不能换成 HTML 页面。
-//
-// 这一页由 Worker 直接出（不经静态资源层），样式全部内联在下面的 `<style>` 里，
-// 不依赖界面的任何 CSS —— 界面资源本身 404 时，这一页仍然自洽。
-// 图标取 `/ui/brand/`。
-
+// Self-contained Worker-rendered 404 page for unmatched /ui/* routes (does not depend on static CSS assets).
 const HTML = `<!doctype html>
 <html lang="zh-CN">
   <head>
@@ -83,9 +75,7 @@ const HTML = `<!doctype html>
 `;
 
 export function notFoundPage(): Response {
-  // 这一页由 Worker 出（不是静态资源），拿不到 `public/_headers` 里的那套头，故在这里单独补齐。
-  // 它没有任何脚本，故 `script-src 'none'`；一段内联 `<style>` 是这页唯一的样式 ——
-  // 与其为它开 `'unsafe-inline'` 去放宽整站策略，不如就地允许（这页不含任何用户数据）。
+  // Worker responses bypass public/_headers, so apply security headers directly here.
   return new Response(HTML, {
     status: 404,
     headers: {

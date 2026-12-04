@@ -109,6 +109,24 @@ describe('parseGroupZip', () => {
     await expect(parseGroupZip(zip)).rejects.toThrow(InvalidGroupDataError);
   });
 
+  it('拒绝点路径段条目（#488：./a、a/./b、a/.. 等）', async () => {
+    for (const bad of ['./a', 'a/./b', 'a/..', './', 'a/./', 'a/../b', '.\\a', 'a\\..\\b']) {
+      await expect(parseGroupZip(zipSync({ [bad]: strToU8('x') })), bad).rejects.toThrow(InvalidGroupDataError);
+    }
+  });
+
+  it('阳性对照：含点的普通文件名与隐藏文件仍被接受（#488）', async () => {
+    const zip = zipSync({
+      '.hidden': strToU8('1'),
+      'a/.env': strToU8('2'),
+      'a/..foo': strToU8('3'),
+      'a/file..txt': strToU8('4'),
+    });
+    const { entries } = await parseGroupZip(zip);
+    const names = entries.filter((e) => !e.isDir).map((e) => e.name).sort();
+    expect(names).toEqual(['.hidden', 'a/..foo', 'a/.env', 'a/file..txt']);
+  });
+
   it('拒绝绝对路径与反斜杠条目', async () => {
     await expect(parseGroupZip(zipSync({ '/abs.txt': strToU8('x') }))).rejects.toThrow(InvalidGroupDataError);
     await expect(parseGroupZip(zipSync({ 'a\\b.txt': strToU8('x') }))).rejects.toThrow(InvalidGroupDataError);

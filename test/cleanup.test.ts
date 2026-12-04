@@ -295,6 +295,72 @@ describe('清理任务（Cron scheduled handler）端到端', () => {
       await putSettings({ retentionMinutes: null, maxSavedHistoryCount: null }).catch(() => {});
     }
   });
+
+  it('Cron 保留期清理默认保护带标签与带标题的过期记录（#578 / #619）', { timeout: 60_000 }, async (ctx) => {
+    if (!cronAvailable) return ctx.skip();
+
+    const pin = await putSettings({ retentionMinutes: 10, maxSavedHistoryCount: 1_000_000 });
+    expect(pin.status, '开保留期覆盖 + 压 trim 失败').toBe(200);
+
+    const old = new Date(Date.now() - 8 * DAY_MS).toISOString();
+    const taggedText = `cron-tagged-${RUN}`;
+    const taggedHash = sha256(taggedText);
+    const titledText = `cron-titled-${RUN}`;
+    const titledHash = sha256(titledText);
+
+    try {
+      const taggedReq = multipart(`bnd${RUN}tagged`, {
+        hash: taggedHash,
+        type: 'Text',
+        text: taggedText,
+        version: '0',
+        isDeleted: 'false',
+        size: String(taggedText.length),
+        createTime: old,
+        lastModified: old,
+        lastAccessed: old,
+        tags: JSON.stringify(['keep-tag']),
+      });
+      expect(
+        (await req('/api/history', { method: 'POST', headers: { 'Content-Type': taggedReq.contentType }, body: taggedReq.body })).status,
+      ).toBe(200);
+
+      const titledReq = multipart(`bnd${RUN}titled`, {
+        hash: titledHash,
+        type: 'Text',
+        text: titledText,
+        version: '0',
+        isDeleted: 'false',
+        size: String(titledText.length),
+        createTime: old,
+        lastModified: old,
+        lastAccessed: old,
+        title: 'Protected Title',
+      });
+      expect(
+        (await req('/api/history', { method: 'POST', headers: { 'Content-Type': titledReq.contentType }, body: titledReq.body })).status,
+      ).toBe(200);
+
+      expect(await triggerCron()).toBeLessThan(400);
+
+      const taggedAfter = (await (await req(`/api/history/Text-${taggedHash}`)).json()) as { isDeleted: boolean };
+      const titledAfter = (await (await req(`/api/history/Text-${titledHash}`)).json()) as { isDeleted: boolean };
+      expect(taggedAfter.isDeleted, '带标签的过期记录不应被 Cron 软删').toBe(false);
+      expect(titledAfter.isDeleted, '带标题的过期记录不应被 Cron 软删').toBe(false);
+    } finally {
+      await req(`/api/history/Text/${taggedHash}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isDelete: true, version: 10_000, lastModified: new Date().toISOString() }),
+      }).catch(() => {});
+      await req(`/api/history/Text/${titledHash}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isDelete: true, version: 10_000, lastModified: new Date().toISOString() }),
+      }).catch(() => {});
+      await putSettings({ retentionMinutes: null, maxSavedHistoryCount: null }).catch(() => {});
+    }
+  });
 });
 
 // ===== 保留策略在线可调（GitHub issue #3）=====
